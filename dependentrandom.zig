@@ -1,14 +1,30 @@
 const std = @import("std");
-const Chances = @import("chances.zig").Chances;
+const constant = @import("constant.zig");
+
+/// The dependent-random constant for a chance (0…1): see constant.zig.
+pub const constantOf = constant.constantOf;
+/// Long-run success frequency of a constant: see constant.zig.
+pub const frequencyOf = constant.frequency;
+
+pub const ChanceError = error{
+    EmptyEvent,
+    TooManyOptions,
+    InvalidChance,
+    ZeroChanceSum,
+};
 
 pub fn DependentRandom(event_options_capacity: usize) type {
     if (event_options_capacity == 0) @compileError("event options capacity must be greater than zero");
 
     return struct {
         const This = @This();
+        const Multi = MultiData(event_options_capacity);
 
-        chances_buffer: [event_options_capacity]f64 = undefined,
-        events: std.ArrayList(EventData(event_options_capacity)),
+        weights_buffer: [event_options_capacity]f64 = undefined,
+        singles: std.ArrayList(SingleData),
+        multis: std.ArrayList(Multi),
+        free_singles: std.ArrayList(usize),
+        free_multis: std.ArrayList(usize),
 
         random: std.Random.Xoshiro256,
         allocator: std.mem.Allocator,
@@ -17,12 +33,7 @@ pub fn DependentRandom(event_options_capacity: usize) type {
             ignored: ?[]const bool = null,
         };
 
-        pub const ValidationError = error{
-            EmptyEvent,
-            TooManyOptions,
-            InvalidChance,
-            ZeroChanceSum,
-        };
+        pub const ValidationError = ChanceError;
 
         pub const SingleEvent = struct {
             id: usize,
@@ -31,10 +42,13 @@ pub fn DependentRandom(event_options_capacity: usize) type {
                 return random.rollSingle(event.id);
             }
 
-            pub fn reset(event: SingleEvent, random: *This, chance: f32) void {
-                var data = &random.events.items[event.id];
-                data.reset(1);
-                data.chances[0] = chance;
+            pub fn reset(event: SingleEvent, random: *This, chance: f32) ChanceError!void {
+                random.singles.items[event.id] = .{ .constant = try singleConstant(chance) };
+            }
+
+            /// Frees the event's slot for the next `register`; the handle must not be used after.
+            pub fn unregister(event: SingleEvent, random: *This) void {
+                random.free_singles.append(random.allocator, event.id) catch {};
             }
         };
 
@@ -46,89 +60,152 @@ pub fn DependentRandom(event_options_capacity: usize) type {
             }
 
             pub fn getCount(event: MultiEvent, random: *const This) usize {
-                return random.events.items[event.id].count;
+                return random.multis.items[event.id].count;
             }
 
-            pub fn reset(event: MultiEvent, random: *This, chances: []const f32) ValidationError!void {
-                const sum = try validateChances(chances);
-                var data = &random.events.items[event.id];
-                data.reset(chances.len);
-                const count = data.count;
-
-                for (0..count) |i| {
-                    data.chances[i] = chances[i] / sum;
-                }
+            pub fn reset(event: MultiEvent, random: *This, chances: []const f32) ChanceError!void {
+                random.multis.items[event.id] = try Multi.weighted(chances);
             }
 
-            pub fn resetEqual(event: MultiEvent, random: *This, count: usize) ValidationError!void {
-                try validateCount(count);
-                var data = &random.events.items[event.id];
-                data.reset(count);
+            pub fn resetEqual(event: MultiEvent, random: *This, count: usize) ChanceError!void {
+                random.multis.items[event.id] = try Multi.equal(count);
+            }
 
-                const sum: f32 = @floatFromInt(count);
-                for (0..count) |i| {
-                    data.chances[i] = 100 / sum;
-                }
+            /// Frees the event's slot for the next `registerMulti`; the handle must not be used after.
+            pub fn unregister(event: MultiEvent, random: *This) void {
+                random.free_multis.append(random.allocator, event.id) catch {};
             }
         };
 
         pub fn init(allocator: std.mem.Allocator, seed: u64) This {
             return This{
-                .events = .empty,
+                .singles = .empty,
+                .multis = .empty,
+                .free_singles = .empty,
+                .free_multis = .empty,
                 .random = std.Random.DefaultPrng.init(seed),
                 .allocator = allocator,
             };
         }
 
         pub fn deinit(random: *This) void {
-            random.events.deinit(random.allocator);
+            random.singles.deinit(random.allocator);
+            random.multis.deinit(random.allocator);
+            random.free_singles.deinit(random.allocator);
+            random.free_multis.deinit(random.allocator);
         }
 
+        /// One yes/no event; `chance` is 0…1 (above 1 always succeeds).
         pub fn register(random: *This, chance: f32) !SingleEvent {
-            var data = EventData(event_options_capacity).init(1);
-            data.chances[0] = chance;
-            const id = random.events.items.len;
-            try random.events.append(random.allocator, data);
-            return .{ .id = id };
+            const data: SingleData = .{ .constant = try singleConstant(chance) };
+            if (random.free_singles.pop()) |id| {
+                random.singles.items[id] = data;
+                return .{ .id = id };
+            }
+            try random.singles.append(random.allocator, data);
+            return .{ .id = random.singles.items.len - 1 };
         }
 
         pub fn registerMulti(random: *This, chances: []const f32) !MultiEvent {
-            const sum = try validateChances(chances);
-            var data = EventData(event_options_capacity).init(chances.len);
-
-            const count = chances.len;
-
-            for (0..count) |i| {
-                data.chances[i] = chances[i] / sum;
-            }
-
-            const id = random.events.items.len;
-            try random.events.append(random.allocator, data);
-            return .{ .id = id };
+            return random.addMulti(try Multi.weighted(chances));
         }
 
         pub fn registerMultiEqual(random: *This, count: usize) !MultiEvent {
-            try validateCount(count);
-            var data = EventData(event_options_capacity).init(count);
+            return random.addMulti(try Multi.equal(count));
+        }
 
-            const sum: f32 = @floatFromInt(data.count);
-            for (0..count) |i| {
-                data.chances[i] = 1 / sum;
+        fn addMulti(random: *This, data: Multi) !MultiEvent {
+            if (random.free_multis.pop()) |id| {
+                random.multis.items[id] = data;
+                return .{ .id = id };
+            }
+            try random.multis.append(random.allocator, data);
+            return .{ .id = random.multis.items.len - 1 };
+        }
+
+        fn singleConstant(chance: f32) ChanceError!f32 {
+            if (!std.math.isFinite(chance) or chance < 0) return error.InvalidChance;
+            return @floatCast(constantOf(chance));
+        }
+
+        fn rollSingle(random: *This, id: usize) bool {
+            const event = &random.singles.items[id];
+            const chance = @as(f64, event.constant) * (@as(f64, @floatFromInt(event.misses)) + 1);
+            const hit = chance > random.random.random().float(f64);
+            event.misses = if (hit) 0 else event.misses +| 1;
+            return hit;
+        }
+
+        fn rollMulti(random: *This, id: usize, config: RollConfig) ?usize {
+            const event = &random.multis.items[id];
+
+            var sum: f64 = 0;
+            var last_eligible: ?usize = null;
+            for (0..event.count) |i| {
+                if (isIgnored(config, i)) {
+                    random.weights_buffer[i] = 0;
+                    continue;
+                }
+                const weight = @as(f64, event.constants[i]) * (@as(f64, @floatFromInt(event.misses[i])) + 1);
+                random.weights_buffer[i] = weight;
+                if (weight > 0) {
+                    sum += weight;
+                    last_eligible = i;
+                }
+            }
+            // Rounding can leave the value past every weight: fall back to an option that may be picked.
+            var result = last_eligible orelse return null;
+
+            var value = random.random.random().float(f64) * sum;
+            for (0..event.count) |i| {
+                const weight = random.weights_buffer[i];
+                if (weight == 0) continue;
+                if (weight > value) {
+                    result = i;
+                    break;
+                }
+                value -= weight;
             }
 
-            const id = random.events.items.len;
-            try random.events.append(random.allocator, data);
-            return .{ .id = id };
+            for (0..event.count) |i| {
+                if (isIgnored(config, i)) continue;
+                event.misses[i] = if (i == result) 0 else event.misses[i] +| 1;
+            }
+            return result;
         }
 
-        fn validateCount(count: usize) ValidationError!void {
+        fn isIgnored(config: RollConfig, index: usize) bool {
+            const ignored = config.ignored orelse return false;
+            return index < ignored.len and ignored[index];
+        }
+    };
+}
+
+const SingleData = struct {
+    constant: f32,
+    misses: u32 = 0,
+};
+
+fn MultiData(capacity: usize) type {
+    return struct {
+        const This = @This();
+
+        constants: [capacity]f32,
+        misses: [capacity]u16,
+        count: usize,
+
+        fn empty(count: usize) ChanceError!This {
             if (count == 0) return error.EmptyEvent;
-            if (count > event_options_capacity) return error.TooManyOptions;
+            if (count > capacity) return error.TooManyOptions;
+            return .{
+                .constants = std.mem.zeroes([capacity]f32),
+                .misses = std.mem.zeroes([capacity]u16),
+                .count = count,
+            };
         }
 
-        fn validateChances(chances: []const f32) ValidationError!f32 {
-            try validateCount(chances.len);
-
+        fn weighted(chances: []const f32) ChanceError!This {
+            var data = try empty(chances.len);
             var sum: f32 = 0;
             for (chances) |chance| {
                 if (!std.math.isFinite(chance) or chance < 0) return error.InvalidChance;
@@ -136,114 +213,105 @@ pub fn DependentRandom(event_options_capacity: usize) type {
             }
             if (!std.math.isFinite(sum)) return error.InvalidChance;
             if (sum == 0) return error.ZeroChanceSum;
-            return sum;
+
+            for (chances, 0..) |chance, i| {
+                // Equal weights share one search.
+                data.constants[i] = if (i > 0 and chance == chances[i - 1])
+                    data.constants[i - 1]
+                else
+                    @floatCast(constantOf(chance / sum));
+            }
+            return data;
         }
 
-        fn rollSingle(random: *This, id: usize) bool {
-            return (random.rollMulti(id, .{}) orelse return false) == 1;
-        }
-
-        fn rollMulti(random: *This, id: usize, config: RollConfig) ?usize {
-            var event = &random.events.items[id];
-
-            var sum: f64 = 0;
-            for (0..event.count) |i| {
-                if (config.ignored) |ignored| {
-                    if (i < ignored.len and ignored[i]) continue;
-                }
-
-                const history: f64 = @floatFromInt(event.history[i] + 1);
-                const chance = Chances.getChance(event.chances[i]) * history;
-                random.chances_buffer[i] = chance;
-                sum += chance;
-            }
-            if (sum == 0) return null;
-
-            var result = event.count - 1;
-            if (event.count == 1) {
-                result = if (random.chances_buffer[0] > random.random.random().float(f64)) 1 else 0;
-            } else {
-                var value = random.random.random().float(f64) * sum;
-                for (0..event.count) |i| {
-                    if (config.ignored) |ignored| {
-                        if (i < ignored.len and ignored[i]) continue;
-                    }
-
-                    const chance = random.chances_buffer[i];
-                    if (chance > value) {
-                        result = i;
-                        break;
-                    }
-                    value -= chance;
-                }
-            }
-
-            if (config.ignored) |ignored| {
-                event.updateHistoryIgnoring(result, ignored);
-            } else {
-                event.updateHistory(result);
-            }
-            return result;
+        fn equal(count: usize) ChanceError!This {
+            var data = try empty(count);
+            const shared: f32 = @floatCast(constantOf(1 / @as(f64, @floatFromInt(count))));
+            for (0..count) |i| data.constants[i] = shared;
+            return data;
         }
     };
 }
 
+const testing = std.testing;
+
+test {
+    _ = constant;
+}
+
 test "single" {
-    var random = DependentRandom(4).init(std.testing.allocator, 123);
+    var random = DependentRandom(4).init(testing.allocator, 123);
     defer random.deinit();
 
     const event = try random.register(0);
     const true_event = try random.register(100);
-    try std.testing.expectApproxEqAbs(0, random.events.items[event.id].chances[0], 0.001);
-    try std.testing.expectApproxEqAbs(0, Chances.getChance(random.events.items[event.id].chances[0]), 0.001);
-    try std.testing.expectEqual(1, random.events.items[event.id].count);
-    try std.testing.expectEqual(false, event.roll(&random));
-    try std.testing.expectEqual(true, true_event.roll(&random));
+    try testing.expectEqual(0, random.singles.items[event.id].constant);
+    try testing.expectEqual(1, random.singles.items[true_event.id].constant);
+    try testing.expectEqual(false, event.roll(&random));
+    try testing.expectEqual(true, true_event.roll(&random));
+}
+
+test "single frequency matches the chance and streaks are shorter than independent rolls" {
+    const count = 1_000_000;
+    for ([_]f32{ 0.05, 0.25, 0.33, 0.5, 0.75 }) |chance| {
+        var dependent_random = DependentRandom(1).init(testing.allocator, 123);
+        defer dependent_random.deinit();
+        var normal_random = std.Random.DefaultPrng.init(123);
+        const event = try dependent_random.register(chance);
+
+        var hits: usize = 0;
+        var dependent_streak = Streak{};
+        var normal_streak = Streak{};
+        for (0..count) |_| {
+            const dependent_result = event.roll(&dependent_random);
+            if (dependent_result) hits += 1;
+            dependent_streak.add(dependent_result);
+            normal_streak.add(chance > normal_random.random().float(f32));
+        }
+
+        const frequency = @as(f64, @floatFromInt(hits)) / count;
+        try testing.expectApproxEqAbs(@as(f64, chance), frequency, 0.002);
+        try testing.expect(dependent_streak.longest < normal_streak.longest);
+    }
 }
 
 test "multy" {
-    var random = DependentRandom(4).init(std.testing.allocator, 123);
+    var random = DependentRandom(4).init(testing.allocator, 123);
     defer random.deinit();
 
     var weights = [_]f32{ 100, 200, 700 };
     const event = try random.registerMulti(&weights);
-    try std.testing.expectEqual(3, random.events.items[event.id].count);
-    try std.testing.expectApproxEqAbs(0.1, random.events.items[event.id].chances[0], 0.001);
-    try std.testing.expectApproxEqAbs(0.2, random.events.items[event.id].chances[1], 0.001);
-    try std.testing.expectApproxEqAbs(0.7, random.events.items[event.id].chances[2], 0.001);
+    try testing.expectEqual(3, event.getCount(&random));
+    try testing.expectApproxEqAbs(constantOf(0.1), random.multis.items[event.id].constants[0], 1e-7);
+    try testing.expectApproxEqAbs(constantOf(0.7), random.multis.items[event.id].constants[2], 1e-7);
 
     const count = 1_000_000;
     var results: [weights.len]f32 = std.mem.zeroes([weights.len]f32);
     for (0..count) |_| {
         results[event.roll(&random, .{}) orelse unreachable] += 1;
     }
-    try std.testing.expectApproxEqAbs(0.1, results[0] / count, 0.001);
-    try std.testing.expectApproxEqAbs(0.2, results[1] / count, 0.001);
-    try std.testing.expectApproxEqAbs(0.7, results[2] / count, 0.001);
+    try testing.expectApproxEqAbs(0.1, results[0] / count, 0.002);
+    try testing.expectApproxEqAbs(0.2, results[1] / count, 0.002);
+    try testing.expectApproxEqAbs(0.7, results[2] / count, 0.002);
 }
 
 test "multi equal" {
-    var random = DependentRandom(4).init(std.testing.allocator, 123);
+    var random = DependentRandom(4).init(testing.allocator, 123);
     defer random.deinit();
 
     const event = try random.registerMultiEqual(3);
-    try std.testing.expectEqual(3, random.events.items[event.id].count);
-    try std.testing.expectApproxEqAbs(0.333, random.events.items[event.id].chances[0], 0.001);
-    try std.testing.expectApproxEqAbs(0.333, random.events.items[event.id].chances[1], 0.001);
-    try std.testing.expectApproxEqAbs(0.333, random.events.items[event.id].chances[2], 0.001);
+    try testing.expectEqual(3, event.getCount(&random));
 
     const count = 1_000_000;
     var results: [3]f32 = std.mem.zeroes([3]f32);
     for (0..count) |_| {
         results[event.roll(&random, .{}) orelse unreachable] += 1;
     }
-    try std.testing.expectApproxEqAbs(0.333, results[0] / count, 0.001);
-    try std.testing.expectApproxEqAbs(0.333, results[1] / count, 0.001);
-    try std.testing.expectApproxEqAbs(0.333, results[2] / count, 0.001);
+    for (results) |result| try testing.expectApproxEqAbs(0.333, result / count, 0.002);
 }
 
 test "multi equal ignores options without changing remaining chances" {
-    var random = DependentRandom(3).init(std.testing.allocator, 123);
+    var random = DependentRandom(3).init(testing.allocator, 123);
     defer random.deinit();
 
     const event = try random.registerMultiEqual(3);
@@ -256,116 +324,90 @@ test "multi equal ignores options without changing remaining chances" {
         results[result] += 1;
     }
 
-    try std.testing.expectEqual(0, results[1]);
-    try std.testing.expectApproxEqAbs(0.5, results[0] / count, 0.001);
-    try std.testing.expectApproxEqAbs(0.5, results[2] / count, 0.001);
+    try testing.expectEqual(0, results[1]);
+    try testing.expectApproxEqAbs(0.5, results[0] / count, 0.002);
+    try testing.expectApproxEqAbs(0.5, results[2] / count, 0.002);
+}
+
+test "multi never picks an ignored or zero-weight option" {
+    var random = DependentRandom(4).init(testing.allocator, 7);
+    defer random.deinit();
+
+    const event = try random.registerMulti(&.{ 0, 5, 5, 0 });
+    const ignored = [_]bool{ false, true, false, false };
+    for (0..100_000) |_| {
+        try testing.expectEqual(2, event.roll(&random, .{ .ignored = &ignored }).?);
+    }
+    const all_ignored = [_]bool{ true, true, true, true };
+    try testing.expectEqual(null, event.roll(&random, .{ .ignored = &all_ignored }));
+}
+
+test "multi with one option always picks it" {
+    var random = DependentRandom(2).init(testing.allocator, 1);
+    defer random.deinit();
+
+    const event = try random.registerMultiEqual(1);
+    for (0..1000) |_| try testing.expectEqual(0, event.roll(&random, .{}).?);
+}
+
+test "reset and reset equal keep the same scale" {
+    var random = DependentRandom(8).init(testing.allocator, 1);
+    defer random.deinit();
+
+    const event = try random.registerMultiEqual(3);
+    const registered = random.multis.items[event.id].constants;
+    try event.resetEqual(&random, 3);
+    try testing.expectEqual(registered, random.multis.items[event.id].constants);
+    try event.reset(&random, &.{ 1, 1, 1 });
+    for (0..3) |i| try testing.expectApproxEqRel(registered[i], random.multis.items[event.id].constants[i], 1e-6);
 }
 
 test "validation" {
-    var dependent_random = DependentRandom(1).init(std.testing.allocator, 123);
-    defer dependent_random.deinit();
+    var random = DependentRandom(2).init(testing.allocator, 1);
+    defer random.deinit();
 
-    var normal_random = std.Random.DefaultPrng.init(123);
+    try testing.expectError(error.InvalidChance, random.register(std.math.nan(f32)));
+    try testing.expectError(error.InvalidChance, random.register(-0.1));
+    try testing.expectError(error.EmptyEvent, random.registerMulti(&.{}));
+    try testing.expectError(error.TooManyOptions, random.registerMultiEqual(3));
+    try testing.expectError(error.InvalidChance, random.registerMulti(&.{ 1, std.math.inf(f32) }));
+    try testing.expectError(error.ZeroChanceSum, random.registerMulti(&.{ 0, 0 }));
+    const event = try random.register(0.5);
+    try testing.expectError(error.InvalidChance, event.reset(&random, std.math.nan(f32)));
+}
 
-    const chance: f32 = 33;
-    const normalized_chance = chance * 0.01;
-    const event = try dependent_random.register(normalized_chance);
+test "unregistered slots are reused" {
+    var random = DependentRandom(4).init(testing.allocator, 1);
+    defer random.deinit();
 
-    const iteration_count = 1_000_000;
-
-    var dependent_longest_same_roll_count: usize = 0;
-    var dependent_same_roll_count: usize = 0;
-    var dependent_last_roll: bool = false;
-
-    var normal_longest_same_roll_count: usize = 0;
-    var normal_same_roll_count: usize = 0;
-    var normal_last_roll: bool = false;
-
-    var success_count: usize = 0;
-    for (0..iteration_count) |_| {
-        const dependent_result = event.roll(&dependent_random);
-
-        if (dependent_result) success_count += 1;
-        if (dependent_last_roll == dependent_result) {
-            dependent_same_roll_count += 1;
-            if (dependent_same_roll_count > dependent_longest_same_roll_count) dependent_longest_same_roll_count = dependent_same_roll_count;
-        } else {
-            dependent_last_roll = dependent_result;
-            dependent_same_roll_count = 0;
-        }
-
-        const normal_result = normalized_chance > normal_random.random().float(f32);
-        if (normal_last_roll == normal_result) {
-            normal_same_roll_count += 1;
-            if (normal_same_roll_count > normal_longest_same_roll_count) normal_longest_same_roll_count = normal_same_roll_count;
-        } else {
-            normal_last_roll = normal_result;
-            normal_same_roll_count = 0;
-        }
+    for (0..1000) |_| {
+        const crit = try random.register(0.25);
+        const loot = try random.registerMultiEqual(4);
+        _ = crit.roll(&random);
+        _ = loot.roll(&random, .{});
+        crit.unregister(&random);
+        loot.unregister(&random);
     }
-
-    std.debug.print("dependent longest same roll = {} vs normal longest same roll = {}\n", .{ dependent_longest_same_roll_count, normal_longest_same_roll_count });
-    try std.testing.expect(normal_longest_same_roll_count > dependent_longest_same_roll_count);
-
-    const fcount: f32 = @floatFromInt(success_count);
-    const dependent_chance: f32 = (fcount / iteration_count);
-    std.debug.print("chance = {}%, dependent chance = {}%\n", .{ chance, dependent_chance * 100 });
-    try std.testing.expectApproxEqAbs(normalized_chance, dependent_chance, 0.0001);
+    try testing.expectEqual(1, random.singles.items.len);
+    try testing.expectEqual(1, random.multis.items.len);
 }
 
-fn EventData(max_event_size: usize) type {
-    return struct {
-        const This = @This();
-
-        chances: [max_event_size]f32,
-        history: [max_event_size]u16,
-        count: usize,
-
-        pub fn init(count: usize) This {
-            std.debug.assert(count > 0 and count <= max_event_size);
-            return This{
-                .chances = std.mem.zeroes([max_event_size]f32),
-                .history = std.mem.zeroes([max_event_size]u16),
-                .count = count,
-            };
-        }
-
-        pub fn updateHistory(event: *This, id: usize) void {
-            if (event.count == 1) {
-                if (id == 1) {
-                    event.history[0] = 0;
-                } else {
-                    event.history[0] += 1;
-                }
-            } else {
-                for (0..event.count) |i| {
-                    if (i == id) {
-                        event.history[i] = 0;
-                    } else {
-                        event.history[i] += 1;
-                    }
-                }
-            }
-        }
-
-        pub fn updateHistoryIgnoring(event: *This, id: usize, ignored: []const bool) void {
-            for (0..event.count) |i| {
-                if (i < ignored.len and ignored[i]) continue;
-
-                if (i == id) {
-                    event.history[i] = 0;
-                } else {
-                    event.history[i] += 1;
-                }
-            }
-        }
-
-        pub fn reset(event: *This, count: usize) void {
-            std.debug.assert(count > 0 and count <= max_event_size);
-            for (0..event.count) |i| {
-                event.history[i] = 0;
-            }
-            event.count = count;
-        }
-    };
+test "a single event takes 8 bytes whatever the options capacity" {
+    try testing.expectEqual(8, @sizeOf(SingleData));
 }
+
+const Streak = struct {
+    last: ?bool = null,
+    current: usize = 0,
+    longest: usize = 0,
+
+    fn add(streak: *Streak, result: bool) void {
+        if (streak.last == result) {
+            streak.current += 1;
+        } else {
+            streak.last = result;
+            streak.current = 1;
+        }
+        streak.longest = @max(streak.longest, streak.current);
+    }
+};

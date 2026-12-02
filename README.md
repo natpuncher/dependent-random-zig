@@ -21,7 +21,12 @@ if (crit.roll(&random)) {
     // critical hit
 }
 
-crit.reset(&random, 0.5);
+try crit.reset(&random, 0.5);
+```
+
+```zig
+// free an event's slot (a despawned unit); the next register reuses it
+crit.unregister(&random);
 ```
 
 ```zig
@@ -53,6 +58,8 @@ Events store only their id. Pass the random by reference when rolling or resetti
 ## how it works
 
 Unlike independent random rolls, dependent random distribution increases an event's effective chance each time it does not occur and resets its history when it does. This reduces long streaks while preserving the configured distribution over time. Ignored multi-event options do not participate in a roll and their history remains unchanged.
+
+On the n-th attempt after the last occurrence the chance is `C * n`. The constant `C` is computed from the configured chance on register and reset (binary search over the exact long-run frequency, `constantOf`), so any chance works without a lookup table and rolls do no extra work.
 
 ## install
 
